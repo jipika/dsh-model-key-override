@@ -31,14 +31,15 @@ window.__ModuleLoader__.load({
 		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
 		/** 前端版本号：每次改这个文件都 +1，用于确认浏览器拿到的是不是新 bundle。 */
-		const REV = "0.3.0";
+		const REV = "0.4.0";
 		/** 与 host 半边 index.js 的 refFor 必须逐字一致。 */
 		const PREFIX = "MK_";
 		const MARK = "data-mko";
 		const STYLE_ID = "dsh-mko-style";
+		const ROUTE_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 		const CSS = [
-			// 整块占满一行，纵向排：标题 / 输入框 / 备注
-			`[${MARK}-field]{display:flex;flex-direction:column;gap:6px;width:100%;}`,
+			// 整块占满整行（适配 DSH 0.3.0 .modelAdvanced 的 2 列 subgrid），纵向排：标题 / 输入框 / 备注
+			`[${MARK}-field]{grid-column:1 / -1;display:flex;flex-direction:column;gap:6px;width:100%;}`,
 			`[${MARK}-label]{font-size:11px;opacity:.7;line-height:1.4;}`,
 			// 输入框独占一行
 			`[${MARK}-input]{display:block;width:100%;box-sizing:border-box;padding:6px 10px;border-radius:8px;border:1px solid rgba(127,127,127,.32);background:transparent;color:inherit;font-size:12px;line-height:1.4;}`,
@@ -59,22 +60,77 @@ window.__ModuleLoader__.load({
 			return `${PREFIX}${stem === "" ? "MODEL" : stem}`;
 		};
 
-		/** 这张卡片对应的 provider 路由名（route 标签优先，退回标题）。 */
+		/**
+		 * 这张卡片对应的 provider 路由名。
+		 * DSH 0.3.0 起，编辑已有供应商与添加目录供应商都传了 hideTitle=true，
+		 * 标题与 route 标签挪到了 .editor 外层，所以按以下顺序解析：
+		 *   ① 编辑已有供应商（li[class*="_rowCard"]）：.rowHead 内 _editorRoute 优先，
+		 *      缺省时说明 provider === displayName，直接读 _rowName；
+		 *   ② 首次配置卡片 / 旧版 DOM（div[class*="_editor"]）：内部 _editorRoute 优先，退回 _editorTitle；
+		 *   ③ 添加目录供应商（div[class*="_addPanel"]）：位于 .editor 之外的 <select> 值；
+		 *   ④ 添加自定义供应商（CustomProviderCard）：.editor 内 route 输入框（符合路由正则时）。
+		 */
 		function providerOf(entry) {
+			const rowCard = entry.closest('[class*="_rowCard"]');
+			if (rowCard !== null) {
+				const head = rowCard.querySelector('[class*="_rowHead"]') ?? rowCard;
+				const route = head.querySelector('[class*="_editorRoute"]');
+				const routeText = route?.textContent?.trim();
+				if (routeText) return routeText;
+				const rowName = head.querySelector('[class*="_rowName"]');
+				const nameText = rowName?.textContent?.trim();
+				if (nameText) return nameText;
+			}
 			const card = entry.closest('[class*="_editor"]');
-			if (card === null) return undefined;
-			const route = card.querySelector('[class*="_editorRoute"]');
-			const routeText = route?.textContent?.trim();
-			if (routeText) return routeText;
-			const title = card.querySelector('[class*="_editorTitle"]');
-			return title?.textContent?.trim() || undefined;
+			if (card !== null) {
+				const route = card.querySelector('[class*="_editorRoute"]');
+				const routeText = route?.textContent?.trim();
+				if (routeText) return routeText;
+				const title = card.querySelector('[class*="_editorTitle"]');
+				const titleText = title?.textContent?.trim();
+				if (titleText) return titleText;
+			}
+			const addPanel = entry.closest('[class*="_addPanel"]');
+			if (addPanel !== null) {
+				for (const select of addPanel.querySelectorAll("select")) {
+					if (card !== null && select.closest('[class*="_editor"]') === card) continue;
+					const val = select.value?.trim();
+					if (val) return val;
+				}
+			}
+			if (card !== null) {
+				const routeInput = card.querySelector('input[placeholder="acme-gateway"]');
+				const customRoute = routeInput?.value?.trim();
+				if (customRoute && ROUTE_PATTERN.test(customRoute)) return customRoute;
+			}
+			return undefined;
 		}
 
-		/** 这一行当前的模型 id（模型行第一个输入框就是 id 字段）。 */
-		function modelIdOf(entry) {
+		/** 这一行对应的模型 id 输入框（模型行展开后第一个输入框就是 id 字段）。 */
+		function modelIdInputOf(entry) {
 			const row = entry.querySelector('[class*="_modelRow"]');
-			const input = row?.querySelector("input");
-			return input?.value?.trim() || undefined;
+			return row?.querySelector("input") ?? null;
+		}
+
+		/** 这一行当前的模型 id。 */
+		function modelIdOf(entry) {
+			return modelIdInputOf(entry)?.value?.trim() || undefined;
+		}
+
+		/** 给某个输入框挂一次轻量监听：值变更时通知重扫（防重复绑定）。 */
+		function watchInput(input, onNotify) {
+			if (input === null || input.getAttribute(`${MARK}-watch`) === "1") return;
+			input.setAttribute(`${MARK}-watch`, "1");
+			let timer;
+			const debounced = () => {
+				if (timer !== undefined) clearTimeout(timer);
+				timer = setTimeout(() => { timer = undefined; onNotify(); }, 350);
+			};
+			input.addEventListener("change", () => {
+				if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+				onNotify();
+			});
+			input.addEventListener("input", debounced);
 		}
 
 		/** 已存状态的一次读取；失败只影响提示文案，绝不抛给调用方。 */
@@ -96,15 +152,27 @@ window.__ModuleLoader__.load({
 			node.textContent = text;
 		}
 
-		function decorate(entry, ctx) {
+		function decorate(entry, ctx, schedule) {
 			const advanced = entry.querySelector('[class*="_modelAdvanced"]');
 			if (advanced === null) return;
-			// 幂等：这一行的展开区已经注入过就跳过（React 重渲染只搬动节点，不会叠第二套）
-			if (advanced.querySelector(`[${MARK}-field]`) !== null) return;
+			// 监听模型 id 输入框及自定义卡片 route 输入框：新加空白行填完 id 或改名后即时同步。
+			watchInput(modelIdInputOf(entry), schedule);
+			const card = entry.closest('[class*="_editor"]');
+			if (card !== null) watchInput(card.querySelector('input[placeholder="acme-gateway"]'), schedule);
+
+			const existing = advanced.querySelector(`[${MARK}-field]`);
 			const provider = providerOf(entry);
 			const model = modelIdOf(entry);
-			if (provider === undefined || model === undefined) return;
+			if (provider === undefined || model === undefined) {
+				if (existing !== null) existing.remove?.();
+				return;
+			}
 			const ref = refFor(provider, model);
+			// 幂等：这一行的展开区已经注入过且 ref 一致就跳过（React 重渲染只搬动节点，不会叠第二套）
+			if (existing !== null) {
+				if (existing.getAttribute(`${MARK}-ref`) === ref) return;
+				existing.remove?.();
+			}
 
 			const field = document.createElement("div");
 			field.setAttribute(`${MARK}-field`, ref);
@@ -153,9 +221,12 @@ window.__ModuleLoader__.load({
 				clear.disabled = state.writable === false || !state.configured;
 			};
 
-			input.addEventListener("change", async () => {
+			let saving = false;
+			const save = async () => {
+				if (saving) return;
 				const value = input.value.trim();
 				if (value.length === 0) return;
+				saving = true;
 				setStatus(status, "保存中…");
 				try {
 					const answer = await ctx.remote.credentials.set(ref, value);
@@ -167,6 +238,16 @@ window.__ModuleLoader__.load({
 					}
 				} catch (e) {
 					setStatus(status, String(e?.message ?? e));
+				} finally {
+					saving = false;
+				}
+			};
+
+			input.addEventListener("change", () => { void save(); });
+			input.addEventListener("keydown", (event) => {
+				if (event.key === "Enter") {
+					event.preventDefault?.();
+					void save();
 				}
 			});
 
@@ -185,9 +266,9 @@ window.__ModuleLoader__.load({
 		}
 
 		/** 扫描全部模型行；只在展开区已渲染时注入。 */
-		function scan(ctx) {
+		function scan(ctx, schedule) {
 			for (const entry of document.querySelectorAll('[class*="_modelEntry"]')) {
-				decorate(entry, ctx);
+				decorate(entry, ctx, schedule);
 			}
 		}
 
@@ -211,7 +292,7 @@ window.__ModuleLoader__.load({
 				scheduled = true;
 				requestAnimationFrame(() => {
 					scheduled = false;
-					scan(ctx);
+					scan(ctx, schedule);
 				});
 			};
 			new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });

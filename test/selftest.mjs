@@ -9,7 +9,7 @@
  */
 import {
   resolveConfig, installInterceptor, refFor, withHeader, authStyleOf,
-  providerEndpoints, endpointFor, decideProvider,
+  providerEndpoints, endpointFor, decideProvider, modelFromUrl, createOwnershipIndex,
 } from "../index.js";
 
 const KEYS = { "MK_GW_MODEL_A": "own-key-a", "MK_GW_MODEL_B": "own-key-b" };
@@ -31,7 +31,9 @@ const check = (label, actual, expected) => {
 check("引用名推导：provider + model", refFor("MK_", "gw", "model-a"), "MK_GW_MODEL_A");
 check("引用名推导：含点/横线折成下划线", refFor("MK_", "gpt", "gpt-5.6-terra"), "MK_GPT_GPT_5_6_TERRA");
 check("授权头形态：Anthropic 用 x-api-key", authStyleOf("anthropic-messages"), { header: "x-api-key", prefix: "" });
+check("授权头形态：Google Gemini 用 x-goog-api-key", authStyleOf("google-generative-ai"), { header: "x-goog-api-key", prefix: "" });
 check("授权头形态：其它用 Bearer authorization", authStyleOf("openai-completions"), { header: "authorization", prefix: "Bearer " });
+check("URL 提取模型：Gemini generateContent 路径", modelFromUrl("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"), "gemini-4-neon");
 check("端点匹配：最长前缀优先", endpointFor(
   [{ provider: "a", baseURL: "http://gw.test" }, { provider: "b", baseURL: "http://gw.test/v1" }],
   "http://gw.test/v1/chat/completions",
@@ -98,25 +100,35 @@ check("归属表为空 → URL 兜底",
 check("两边都判不出来 → 不干预（返回 undefined）",
   decideProvider({ model: "whatever", url: "https://unknown.test/v1/x", endpoints: SHARED, owners: new Map() }), undefined);
 
-// 端点去重：同一个 adapter 实例服务多个 route 时，每个 provider 只应被收集一次
+// 端点去重与目录型 provider 回退：同一 adapter 多 route 只收一次，无显式 baseURL/api 时回退 piProvider
 const sharedAdapter = {
   config: {
     profiles: () => new Map([
       ["claude", { baseURL: "https://cf.heilovehei.com", api: "anthropic-messages" }],
       ["grok", { baseURL: "https://cf.heilovehei.com", api: "openai-completions" }],
+      ["zai", { piProvider: { baseUrl: "https://api.z.ai/v1/", models: [{ id: "glm-5.3-flash", api: "openai-completions", baseUrl: "https://api.z.ai/v1" }] } }],
     ]),
   },
 };
+let slowCalled = false;
 const fakeCtx = {
   llm: {
     adapters: new Map([
       ["claude", { provider: { id: "claude", name: "claude" }, adapter: sharedAdapter }],
       ["grok", { provider: { id: "grok", name: "grok" }, adapter: sharedAdapter }],
+      ["zai", { provider: { id: "zai", name: "zai" }, adapter: sharedAdapter }],
+      ["external-slow", { provider: { id: "external-slow", name: "external-slow" }, adapter: { listModels: async () => { slowCalled = true; return [{ id: "x" }]; } } }],
     ]),
   },
 };
-check("端点收集：同一 adapter 多 route → 每个 provider 只收一次",
-  providerEndpoints(fakeCtx).map(entry => entry.provider), ["claude", "grok"]);
+check("端点收集：同一 adapter 多 route 只收一次，且目录型 provider 回退 piProvider.baseUrl",
+  providerEndpoints(fakeCtx), [
+    { provider: "claude", baseURL: "https://cf.heilovehei.com", api: "anthropic-messages" },
+    { provider: "grok", baseURL: "https://cf.heilovehei.com", api: "openai-completions" },
+    { provider: "zai", baseURL: "https://api.z.ai/v1", api: "openai-completions" },
+  ]);
+await createOwnershipIndex(fakeCtx).get();
+check("归属索引跳过无 profiles 的外部适配器（不阻塞首请求）", slowCalled, false);
 
 // ── 引擎：真起 fetch 拦截，用本地 http 服务器看实际收到的头 ────────────────
 import { createServer } from "node:http";

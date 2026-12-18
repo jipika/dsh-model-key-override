@@ -161,17 +161,19 @@ export function headerOf(headers, name) {
   return undefined;
 }
 
+const STALE_AUTH_HEADERS = ["authorization", "x-api-key", "api-key", "x-goog-api-key"];
+
 /**
  * 换掉请求的授权头，返回新的 headers（Headers 进 Headers 出，对象进对象出）。
  * @param headers - 原始 headers。
- * @param headerName - 要写的头名（authorization / x-api-key）。
+ * @param headerName - 要写的头名（authorization / x-api-key / x-goog-api-key）。
  * @param write - 头值（已含前缀，如 `Bearer sk-…`）。
  * @returns 新的 headers 值。
  */
 export function withHeader(headers, headerName, write) {
   if (headers !== undefined && headers !== null && typeof headers.get === "function") {
     const next = new Headers(headers);
-    for (const stale of ["authorization", "x-api-key", "api-key"]) {
+    for (const stale of STALE_AUTH_HEADERS) {
       if (stale !== headerName.toLowerCase()) next.delete(stale);
     }
     next.set(headerName, write);
@@ -179,7 +181,7 @@ export function withHeader(headers, headerName, write) {
   }
   const next = {};
   for (const [key, value] of Object.entries(headers ?? {})) {
-    if (["authorization", "x-api-key", "api-key"].includes(key.toLowerCase())
+    if (STALE_AUTH_HEADERS.includes(key.toLowerCase())
       && key.toLowerCase() !== headerName.toLowerCase()) continue;
     next[key] = value;
   }
@@ -187,17 +189,30 @@ export function withHeader(headers, headerName, write) {
   return next;
 }
 
-/** 该 provider 的授权头形态：Anthropic 协议用 x-api-key，其余用 Bearer authorization。 */
+/** 该 provider 的授权头形态：Anthropic 用 x-api-key，Google Gemini 用 x-goog-api-key，其余用 Bearer authorization。 */
 export function authStyleOf(api) {
-  return typeof api === "string" && api.startsWith("anthropic")
-    ? { header: "x-api-key", prefix: "" }
-    : { header: "authorization", prefix: "Bearer " };
+  if (typeof api === "string" && api.startsWith("anthropic")) {
+    return { header: "x-api-key", prefix: "" };
+  }
+  if (typeof api === "string" && api.startsWith("google")) {
+    return { header: "x-goog-api-key", prefix: "" };
+  }
+  return { header: "authorization", prefix: "Bearer " };
+}
+
+/** 从 URL 提取模型名（兜底 Google Gemini 这类把 model 放在路径 `/models/<id>:generateContent` 里的协议）。 */
+export function modelFromUrl(url) {
+  if (typeof url !== "string") return undefined;
+  const match = url.match(/\/models\/([^/:?#]+):(?:streamGenerateContent|generateContent)\b/);
+  if (!match) return undefined;
+  try { return decodeURIComponent(match[1]); } catch { return match[1]; }
 }
 
 /**
  * 遍历 llm 的 adapter 注册表，收集 provider → { baseURL, api }。
  * 同一个 adapter 实例常服务多个 route，所以按 route 从它自己的 profiles() 里取那一条，
  * 而不是把整张 profiles 表摊平（否则每个 provider 会被重复收集）。
+ * 目录型 provider 未显式覆写 baseURL / api 时，回退读 piProvider 及其首条模型的默认值。
  * @returns {Array<{provider: string, baseURL: string, api?: string}>}
  */
 export function providerEndpoints(ctx) {
@@ -214,13 +229,23 @@ export function providerEndpoints(ctx) {
     const id = typeof registration?.provider?.id === "string" ? registration.provider.id : route;
     if (seen.has(id)) continue;
     const profile = resolved.get(id);
-    const baseURL = typeof profile?.baseURL === "string" ? profile.baseURL : undefined;
+    const firstModel = Array.isArray(profile?.piProvider?.models) ? profile.piProvider.models[0] : undefined;
+    const baseURL = (typeof profile?.baseURL === "string" && profile.baseURL.length > 0)
+      ? profile.baseURL
+      : (typeof profile?.piProvider?.baseUrl === "string" && profile.piProvider.baseUrl.length > 0)
+        ? profile.piProvider.baseUrl
+        : (typeof firstModel?.baseUrl === "string" && firstModel.baseUrl.length > 0)
+          ? firstModel.baseUrl
+          : undefined;
     if (baseURL === undefined || baseURL.length === 0) continue;
+    const api = typeof profile?.api === "string"
+      ? profile.api
+      : (typeof firstModel?.api === "string" ? firstModel.api : undefined);
     seen.add(id);
     found.push({
       provider: id,
       baseURL: baseURL.replace(/\/+$/, ""),
-      ...(typeof profile.api === "string" ? { api: profile.api } : {}),
+      ...(api !== undefined ? { api } : {}),
     });
   }
   return found;
@@ -248,19 +273,26 @@ export function createOwnershipIndex(ctx) {
     const owners = new Map();
     const map = ctx?.llm?.adapters;
     if (!(map instanceof Map)) return owners;
+    const tasks = [];
     for (const [route, registration] of map) {
       const adapter = registration?.adapter;
       if (typeof adapter?.listModels !== "function") continue;
-      try {
-        const list = await adapter.listModels(route);
-        for (const info of list ?? []) {
-          const id = typeof info?.id === "string" ? info.id : undefined;
-          if (id === undefined || id.length === 0) continue;
-          if (!owners.has(id)) owners.set(id, new Set());
-          owners.get(id).add(route);
-        }
-      } catch { /* 该 route 的目录不可读：不参与归属判定 */ }
+      // 只索引带 profiles() 的适配器（pi-ai 家族）；跳过 trae/qoder/opencode 等
+      // 会触发远端 HTTP 请求拉目录的外部适配器，避免首请求被阻塞数秒。
+      if (typeof adapter?.config?.profiles !== "function") continue;
+      tasks.push((async () => {
+        try {
+          const list = await adapter.listModels(route);
+          for (const info of list ?? []) {
+            const id = typeof info?.id === "string" ? info.id : undefined;
+            if (id === undefined || id.length === 0) continue;
+            if (!owners.has(id)) owners.set(id, new Set());
+            owners.get(id).add(route);
+          }
+        } catch { /* 该 route 的目录不可读：不参与归属判定 */ }
+      })());
     }
+    await Promise.allSettled(tasks);
     return owners;
   };
   return {
@@ -408,6 +440,9 @@ export function installInterceptor({ ctx, config, endpoints, owners }) {
         try { model = JSON.parse(body.text)?.model; } catch { model = undefined; }
       }
       if (typeof model !== "string" || model.length === 0) {
+        model = modelFromUrl(url);
+      }
+      if (typeof model !== "string" || model.length === 0) {
         if (trace) diag("pass", { reason: "no-model", url: originPath(url), body: body.kind });
         return originalFetch(input, init);
       }
@@ -489,8 +524,11 @@ export function apply(ctx, rawConfig) {
     return endpointCache;
   };
   const owners = createOwnershipIndex(ctx);
-  // adapters 变化（provider 增删/配置改动）后两张表都失效：装配顺序无关。
-  ctx.on?.("llm/adapters-updated", () => { endpointCache = undefined; owners.invalidate(); });
+  // adapters 变化、模型目录变化或设置热更新（改 baseURL / 增删模型）后两张表都失效：装配顺序无关。
+  const invalidate = () => { endpointCache = undefined; owners.invalidate(); };
+  ctx.on?.("llm/adapters-updated", invalidate);
+  ctx.on?.("llm/models-updated", invalidate);
+  ctx.on?.("loader/volatile-update", invalidate);
   const interceptor = installInterceptor({ ctx, config, endpoints, owners });
   ctx.effect?.(() => () => {
     interceptor.restore();
