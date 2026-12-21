@@ -42,7 +42,7 @@
  * · 只在能确定归属的请求上动手；判不出来就原样放行；
  * · 专属 key 只在内存里参与拼头，不落盘、不进日志（诊断只记引用名）。
  */
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -108,10 +108,20 @@ function originPath(url) {
 const DIAG = process.env.MODEL_KEY_OVERRIDE_DIAG
   || join(process.env.DSH_HOME || join(homedir(), ".dsh"), "model-key-override-diag.ndjson");
 
-/** 追加诊断；绝不拖垮请求路径。 */
+const DIAG_MAX_BYTES = 2 * 1024 * 1024;
+const DIAG_CHECK_EVERY = 200;
+let diagWrites = 0;
+
+/** 追加诊断；超过 2MB 自动轮转为 .1；绝不拖垮请求路径。 */
 function diag(event, extra = {}) {
   try {
     mkdirSync(DIAG.slice(0, DIAG.lastIndexOf("/")), { recursive: true });
+    if (diagWrites === 0 || diagWrites % DIAG_CHECK_EVERY === 0) {
+      try {
+        if (statSync(DIAG).size >= DIAG_MAX_BYTES) renameSync(DIAG, `${DIAG}.1`);
+      } catch { /* 文件不存在或并发竞态时跳过 */ }
+    }
+    diagWrites += 1;
     appendFileSync(DIAG, `${JSON.stringify({ at: new Date().toISOString(), pid: process.pid, event, ...extra })}\n`);
   } catch { /* ignore */ }
 }
