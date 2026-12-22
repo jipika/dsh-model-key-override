@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-key-override",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "给单个模型配「专属 key」：有则用它、无则走供应商那把。host 半边在进程内按 body.model 换授权头；client 半边在官方模型卡片里注入输入框。",
   "type": "module",
   "main": "./index.js",
